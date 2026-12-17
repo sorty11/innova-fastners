@@ -1,0 +1,41 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function myProfile() {
+      return get(/databases/$(database)/documents/staff_profiles/$(request.auth.uid)).data;
+    }
+
+    function isActiveStaff() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/staff_profiles/$(request.auth.uid))
+        && myProfile().is_active == true
+        && myProfile().approval_status == 'approved';
+    }
+
+    function isActiveOwner() {
+      return isActiveStaff() && myProfile().role == 'owner';
+    }
+
+    match /staff_profiles/{userId} {
+      allow read: if isSignedIn() && (request.auth.uid == userId || isActiveOwner());
+      allow create: if isSignedIn()
+        && request.auth.uid == userId
+        && request.resource.data.id == request.auth.uid
+        && request.resource.data.role == 'staff'
+        && request.resource.data.is_active == false
+        && request.resource.data.approval_status == 'pending';
+      allow update, delete: if isActiveOwner();
+    }
+
+    match /ops_messages/{messageId} {
+      allow read: if isActiveStaff();
+      allow create: if isActiveStaff()
+        && request.resource.data.sender_id == request.auth.uid;
+      allow update, delete: if isActiveOwner();
+    }
+  }
+}

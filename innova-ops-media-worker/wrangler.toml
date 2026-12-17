@@ -1,0 +1,7 @@
+name = "innova-ops-media"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+
+[vars]
+FIREBASE_PROJECT_ID = "innova-ops-614b7"
+SUPABASE_BUCKET = "ops-chat-media"

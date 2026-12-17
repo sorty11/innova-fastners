@@ -1,0 +1,27 @@
+# Secrets & Environment
+.env
+.env.*
+!.env.example
+*.keystore
+*.jks
+
+# Dependencies & Build Outputs
+node_modules/
+dist/
+.output/
+.wrangler/
+.tanstack/
+.temp/
+
+# Android Build Artifacts
+innova-ops-android/android/.gradle/
+innova-ops-android/android/build/
+innova-ops-android/android/app/build/
+innova-ops-android/android/local.properties
+innova-ops-android/android/.idea/
+*.apk
+*.aab
+
+# OS / Editor
+.DS_Store
+Thumbs.db

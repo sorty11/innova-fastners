@@ -5,3 +5,4 @@ compatibility_date = "2026-12-01"
 [vars]
 FIREBASE_PROJECT_ID = "innova-ops-614b7"
 SUPABASE_BUCKET = "ops-chat-media"
+GOOGLE_SPREADSHEET_ID = "1wYD2pi2XyKwp_lhIQYvlE5smZ2av5lD-pMiaeqGfnzs"

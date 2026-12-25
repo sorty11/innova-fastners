@@ -1,5 +1,82 @@
 @import "tailwindcss";
 
+:root,
+[data-theme="light"] {
+  --bg-app: #f7f8fa;
+  --bg-surface: #ffffff;
+  --bg-elevated: #ffffff;
+  --bg-subtle: #f1f3f6;
+  --bg-glass: rgba(255, 255, 255, 0.88);
+  --text-primary: #20252d;
+  --text-secondary: #68717d;
+  --text-muted: #8a94a2;
+  --border-default: #e4e8ed;
+  --border-strong: #d0d7e2;
+  --accent: #e76b35;
+  --accent-hover: #d35c29;
+  --accent-muted: #fff1e9;
+  --accent-border: rgba(231, 107, 53, 0.28);
+  --accent-text: #ffffff;
+
+  --success-bg: #ecfdf3;
+  --success-border: #bbf7d0;
+  --success-text: #166534;
+
+  --warning-bg: #fff8eb;
+  --warning-border: #fde68a;
+  --warning-text: #92400e;
+
+  --error-bg: #fef2f2;
+  --error-border: #fecaca;
+  --error-text: #991b1b;
+
+  --info-bg: #eff6ff;
+  --info-border: #bfdbfe;
+  --info-text: #1e40af;
+
+  --shadow-xs: 0 1px 2px rgba(16, 24, 40, 0.04);
+  --shadow-sm: 0 1px 3px rgba(16, 24, 40, 0.06), 0 1px 2px rgba(16, 24, 40, 0.03);
+  --shadow-md: 0 10px 28px rgba(16, 24, 40, 0.1), 0 2px 6px rgba(16, 24, 40, 0.04);
+}
+
+[data-theme="dark"] {
+  --bg-app: #15191f;
+  --bg-surface: #20252d;
+  --bg-elevated: #29313b;
+  --bg-subtle: #1b2028;
+  --bg-glass: rgba(32, 37, 45, 0.88);
+  --text-primary: #f5f7fa;
+  --text-secondary: #a5afbc;
+  --text-muted: #7b8696;
+  --border-default: #343e4a;
+  --border-strong: #435060;
+  --accent: #e76b35;
+  --accent-hover: #f07b47;
+  --accent-muted: rgba(231, 107, 53, 0.14);
+  --accent-border: rgba(231, 107, 53, 0.34);
+  --accent-text: #ffffff;
+
+  --success-bg: rgba(22, 163, 74, 0.14);
+  --success-border: rgba(34, 197, 94, 0.32);
+  --success-text: #86efac;
+
+  --warning-bg: rgba(217, 119, 6, 0.14);
+  --warning-border: rgba(245, 158, 11, 0.32);
+  --warning-text: #fcd34d;
+
+  --error-bg: rgba(220, 38, 38, 0.14);
+  --error-border: rgba(239, 68, 68, 0.32);
+  --error-text: #fca5a5;
+
+  --info-bg: rgba(37, 99, 235, 0.14);
+  --info-border: rgba(59, 130, 246, 0.32);
+  --info-text: #93c5fd;
+
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.24);
+  --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.28);
+  --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.44);
+}
+
 html,
 body,
 #root {
@@ -7,4 +84,144 @@ body,
   margin: 0;
   padding: 0;
   overscroll-behavior: none;
+  background-color: var(--bg-app);
+  color: var(--text-primary);
+  font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+button,
+a,
+[role="button"] {
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+}
+
+button:focus-visible,
+a:focus-visible,
+input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Selective glassmorphism for headers, composer chrome, and overlays */
+.surface-glass {
+  background-color: var(--bg-glass);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+/* GPU-composited tactile press feedback (colors stay responsive under reduced motion) */
+.tap-press {
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease,
+    opacity 140ms ease;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .tap-press {
+    transition:
+      transform 120ms cubic-bezier(0.2, 0.8, 0.2, 1),
+      background-color 140ms ease,
+      border-color 140ms ease,
+      color 140ms ease,
+      opacity 140ms ease;
+  }
+
+  .tap-press:active:not(:disabled) {
+    transform: scale(0.975);
+  }
+}
+
+/* Keyframes strictly on compositor properties (opacity & transform) */
+@keyframes innova-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes innova-fade-up {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes innova-scale-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 4px, 0) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes innova-toast-in {
+  from {
+    opacity: 0;
+    transform: translate3d(-50%, 10px, 0) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(-50%, 0, 0) scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .anim-fade-in {
+    animation: innova-fade-in 160ms ease-out both;
+  }
+
+  .anim-fade-up {
+    animation: innova-fade-up 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  .anim-scale-in {
+    animation: innova-scale-in 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  .anim-toast-in {
+    animation: innova-toast-in 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+}
+
+/* Defer layout/paint for off-screen older chat messages only */
+.msg-row-deferred {
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 78px;
+}
+
+/* Smooth inertial scrolling inside mobile WebView scroll containers */
+.scroll-region {
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+}
+
+/* Subtle custom scrollbars */
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
 }

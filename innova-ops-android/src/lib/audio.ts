@@ -31,10 +31,35 @@ export async function normalizeVoiceNoteBlob(
       }
     }
 
+    // Downsample to 16 kHz mono when OfflineAudioContext is available (standard speech rate for Android & Gemini)
+    let targetSamples = mono;
+    let targetSampleRate = sampleRate;
+    const OfflineCtx =
+      window.OfflineAudioContext ||
+      (window as unknown as { webkitOfflineAudioContext?: typeof OfflineAudioContext }).webkitOfflineAudioContext;
+
+    if (OfflineCtx && sampleRate !== 16000) {
+      try {
+        const targetLength = Math.max(1, Math.ceil(audioBuffer.duration * 16000));
+        const offline = new OfflineCtx(1, targetLength, 16000);
+        const monoBuf = offline.createBuffer(1, length, sampleRate);
+        monoBuf.copyToChannel(mono, 0);
+        const src = offline.createBufferSource();
+        src.buffer = monoBuf;
+        src.connect(offline.destination);
+        src.start(0);
+        const rendered = await offline.startRendering();
+        targetSamples = rendered.getChannelData(0);
+        targetSampleRate = 16000;
+      } catch {
+        // Fallback to original sampleRate
+      }
+    }
+
     // Measure peak amplitude
     let peak = 0;
-    for (let i = 0; i < length; i++) {
-      const abs = Math.abs(mono[i]);
+    for (let i = 0; i < targetSamples.length; i++) {
+      const abs = Math.abs(targetSamples[i]);
       if (abs > peak) peak = abs;
     }
 
@@ -43,14 +68,13 @@ export async function normalizeVoiceNoteBlob(
     const gain = peak > 0.002 && peak < targetPeak ? Math.min(targetPeak / peak, 8.0) : 1.0;
 
     if (gain > 1.0) {
-      for (let i = 0; i < length; i++) {
-        const sample = mono[i] * gain;
-        // Soft-limit just in case
-        mono[i] = Math.max(-0.98, Math.min(0.98, sample));
+      for (let i = 0; i < targetSamples.length; i++) {
+        const sample = targetSamples[i] * gain;
+        targetSamples[i] = Math.max(-0.98, Math.min(0.98, sample));
       }
     }
 
-    const wavBuffer = encodeMonoWav(mono, sampleRate);
+    const wavBuffer = encodeMonoWav(targetSamples, targetSampleRate);
     return {
       blob: new Blob([wavBuffer], { type: "audio/wav" }),
       mime: "audio/wav",

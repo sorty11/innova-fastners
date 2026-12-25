@@ -1,9 +1,25 @@
-export interface Env {
-  FIREBASE_PROJECT_ID: string;
-  SUPABASE_BUCKET: string;
-  SUPABASE_URL: string;
-  SUPABASE_SERVICE_ROLE_KEY: string;
-}
+import {
+  acquireAiProcessingLock,
+  callGemini25Flash,
+  transcribeVoiceAudio,
+  updateFirestoreMessageAiFields,
+  type AiEnv,
+  type AiExtractionResult,
+} from "./ai";
+import { getGoogleAccessToken } from "./google-auth";
+import { authorizeMediaAccess } from "./media-auth";
+import { inspectWorkbookStructure } from "./sheets";
+import { findAndResolvePendingToolingContext } from "./tooling";
+import { sendStaffMessagePushToOwners } from "./push";
+import {
+  checkRegisterRateLimit,
+  registerPendingStaffAtomically,
+  releaseStaffPhoneAtomically,
+} from "./staff-register";
+import { readLedgerEntry, writeLedgerEntry, writeTransactionToSheet } from "./sheets-writer";
+import { validateExtractionForSheet } from "./validation";
+
+export interface Env extends AiEnv {}
 
 const MAX_BYTES = 25 * 1024 * 1024;
 const ALLOWED_MIMES = new Set([
@@ -45,15 +61,15 @@ function json(data: unknown, status = 200, origin: string | null = null): Respon
   });
 }
 
-function base64UrlToUint8Array(b64u: string): Uint8Array {
+function base64UrlToUint8Array(b64u: string): Uint8Array<ArrayBuffer> {
   const b64 = b64u.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(b64u.length / 4) * 4, "=");
   const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
+  const out = new Uint8Array(new ArrayBuffer(bin.length));
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
   return out;
 }
 
-async function verifyFirebaseToken(token: string, projectId: string): Promise<{ uid: string }> {
+async function verifyFirebaseToken(token: string, projectId: string): Promise<{ uid: string; signInProvider: string | null }> {
   const parts = token.split(".");
   if (parts.length !== 3) throw new Error("Invalid token format");
   const [headerB64, payloadB64, sigB64] = parts;
@@ -67,6 +83,7 @@ async function verifyFirebaseToken(token: string, projectId: string): Promise<{ 
     iss?: string;
     sub?: string;
     exp?: number;
+    firebase?: { sign_in_provider?: string };
   };
 
   if (header.alg !== "RS256" || !header.kid) throw new Error("Unsupported token algorithm");
@@ -99,10 +116,10 @@ async function verifyFirebaseToken(token: string, projectId: string): Promise<{ 
   );
   if (!ok) throw new Error("Invalid token signature");
 
-  return { uid: payload.sub };
+  return { uid: payload.sub, signInProvider: payload.firebase?.sign_in_provider ?? null };
 }
 
-async function verifyActiveStaff(token: string, uid: string, projectId: string): Promise<void> {
+async function verifyActiveStaff(token: string, uid: string, projectId: string): Promise<{ role: "owner" | "staff" }> {
   const url = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents/staff_profiles/${uid}`;
   const res = await fetch(url, {
     headers: { Authorization: `Bearer ${token}` },
@@ -124,6 +141,7 @@ async function verifyActiveStaff(token: string, uid: string, projectId: string):
   if (!isActive || status !== "approved" || (role !== "owner" && role !== "staff")) {
     throw new Error("Account is not active or approved");
   }
+  return { role };
 }
 
 export default {
@@ -139,12 +157,151 @@ export default {
     if (!token) return json({ error: "Missing Authorization Bearer token" }, 401, origin);
 
     let uid: string;
+    let signInProvider: string | null = null;
     try {
       const verified = await verifyFirebaseToken(token, env.FIREBASE_PROJECT_ID);
       uid = verified.uid;
-      await verifyActiveStaff(token, uid, env.FIREBASE_PROJECT_ID);
+      signInProvider = verified.signInProvider;
     } catch (err) {
       return json({ error: err instanceof Error ? err.message : "Unauthorized" }, 403, origin);
+    }
+
+    // Anonymous staff registration endpoint runs BEFORE verifyActiveStaff
+    if (request.method === "POST" && url.pathname === "/staff/register") {
+      if (signInProvider !== "anonymous") {
+        return json(
+          { error: "Anonymous authentication is required for staff registration." },
+          403,
+          origin,
+        );
+      }
+      const clientIp = request.headers.get("CF-Connecting-IP")?.trim() ?? "";
+      if (!clientIp || !/^[0-9a-fA-F.:]+$/.test(clientIp)) {
+        return json({ error: "Missing or invalid client IP header." }, 400, origin);
+      }
+      const ipLimit = checkRegisterRateLimit(`ip:${clientIp}`);
+      const uidLimit = checkRegisterRateLimit(`uid:${uid}`);
+      if (!ipLimit.allowed || !uidLimit.allowed) {
+        const retryAfter = Math.max(ipLimit.retryAfterSec, uidLimit.retryAfterSec);
+        return new Response(
+          JSON.stringify({ error: "Too many registration attempts. Please try again later." }),
+          {
+            status: 429,
+            headers: {
+              ...corsHeaders(origin),
+              "Content-Type": "application/json",
+              "Retry-After": String(retryAfter),
+            },
+          },
+        );
+      }
+
+      if (!env.GOOGLE_SERVICE_ACCOUNT_JSON) {
+        return json({ error: "GOOGLE_SERVICE_ACCOUNT_JSON secret is not configured." }, 503, origin);
+      }
+      const rawBody = await request.text();
+      if (rawBody.length > 2048) {
+        return json({ error: "Request body too large." }, 413, origin);
+      }
+      let body: { fullName?: string; phoneNumber?: string } = {};
+      try {
+        body = JSON.parse(rawBody || "{}") as { fullName?: string; phoneNumber?: string };
+      } catch {
+        return json({ error: "Invalid JSON body." }, 400, origin);
+      }
+      try {
+        const googleToken = await getGoogleAccessToken(env.GOOGLE_SERVICE_ACCOUNT_JSON, [
+          "https://www.googleapis.com/auth/datastore",
+        ]);
+        const result = await registerPendingStaffAtomically({
+          projectId: env.FIREBASE_PROJECT_ID,
+          accessToken: googleToken,
+          uid,
+          fullName: String(body.fullName ?? ""),
+          phoneNumber: String(body.phoneNumber ?? ""),
+        });
+        if (!result.ok) {
+          return json({ error: result.error }, result.status, origin);
+        }
+        return json({ ok: true, uid: result.uid, phone_number: result.phone, approval_status: "pending" }, 200, origin);
+      } catch (err) {
+        return json({ error: err instanceof Error ? err.message : "Registration error" }, 502, origin);
+      }
+    }
+
+    let role: "owner" | "staff";
+    try {
+      const staffInfo = await verifyActiveStaff(token, uid, env.FIREBASE_PROJECT_ID);
+      role = staffInfo.role;
+    } catch (err) {
+      return json({ error: err instanceof Error ? err.message : "Unauthorized" }, 403, origin);
+    }
+
+    // Owner-only: deactivate an old staff UID and release its phone_registry entry atomically
+    if (request.method === "POST" && url.pathname === "/staff/release-phone") {
+      if (role !== "owner") {
+        return json({ error: "Owner privileges required." }, 403, origin);
+      }
+      if (!env.GOOGLE_SERVICE_ACCOUNT_JSON) {
+        return json({ error: "GOOGLE_SERVICE_ACCOUNT_JSON secret is not configured." }, 503, origin);
+      }
+      const body = (await request.json().catch(() => ({}))) as {
+        staffUid?: string;
+        phoneNumber?: string;
+      };
+      try {
+        const googleToken = await getGoogleAccessToken(env.GOOGLE_SERVICE_ACCOUNT_JSON, [
+          "https://www.googleapis.com/auth/datastore",
+        ]);
+        const result = await releaseStaffPhoneAtomically({
+          projectId: env.FIREBASE_PROJECT_ID,
+          accessToken: googleToken,
+          staffUid: String(body.staffUid ?? ""),
+          phoneNumber: String(body.phoneNumber ?? ""),
+        });
+        if (!result.ok) {
+          return json({ error: result.error }, result.status, origin);
+        }
+        return json({ ok: true, staffUid: result.staffUid, phone_number: result.phone }, 200, origin);
+      } catch (err) {
+        return json({ error: err instanceof Error ? err.message : "Release phone error" }, 502, origin);
+      }
+    }
+
+    // Staff message push notification to owner devices (FCM HTTP v1, deduplicated)
+    if (request.method === "POST" && url.pathname === "/push/notify-message") {
+      if (!env.GOOGLE_SERVICE_ACCOUNT_JSON) {
+        return json({ error: "GOOGLE_SERVICE_ACCOUNT_JSON secret is not configured." }, 503, origin);
+      }
+      const body = (await request.json().catch(() => ({}))) as { messageId?: string };
+      const messageId = body.messageId?.trim();
+      if (!messageId) {
+        return json({ error: "Missing messageId." }, 400, origin);
+      }
+      try {
+        const [datastoreToken, fcmToken] = await Promise.all([
+          getGoogleAccessToken(env.GOOGLE_SERVICE_ACCOUNT_JSON, [
+            "https://www.googleapis.com/auth/datastore",
+          ]),
+          getGoogleAccessToken(env.GOOGLE_SERVICE_ACCOUNT_JSON, [
+            "https://www.googleapis.com/auth/firebase.messaging",
+          ]),
+        ]);
+        const result = await sendStaffMessagePushToOwners({
+          projectId: env.FIREBASE_PROJECT_ID,
+          datastoreToken,
+          fcmToken,
+          callerUid: uid,
+          callerRole: role,
+          messageId,
+        });
+        if (!result.ok) {
+          return json({ error: result.error }, result.status, origin);
+        }
+        return json(result, 200, origin);
+      } catch (err) {
+        return json({ error: err instanceof Error ? err.message : "Push notification failed" }, 502, origin);
+      }
     }
 
     if (request.method === "POST" && url.pathname === "/upload") {
@@ -194,8 +351,58 @@ export default {
 
     if (request.method === "GET" && url.pathname === "/media") {
       const key = url.searchParams.get("key") ?? "";
+      const messageId = (url.searchParams.get("messageId") ?? "").trim();
       if (!key.startsWith("ops-media/")) {
         return json({ error: "Invalid media key" }, 400, origin);
+      }
+      if (!messageId) {
+        return json({ error: "Missing messageId for authorized media retrieval" }, 400, origin);
+      }
+      if (!env.GOOGLE_SERVICE_ACCOUNT_JSON) {
+        return json({ error: "GOOGLE_SERVICE_ACCOUNT_JSON secret is not configured." }, 503, origin);
+      }
+
+      const firestoreToken = await getGoogleAccessToken(env.GOOGLE_SERVICE_ACCOUNT_JSON, [
+        "https://www.googleapis.com/auth/datastore",
+      ]);
+      const msgRes = await fetch(
+        `https://firestore.googleapis.com/v1/projects/${env.FIREBASE_PROJECT_ID}/databases/(default)/documents/ops_messages/${encodeURIComponent(messageId)}`,
+        { headers: { Authorization: `Bearer ${firestoreToken}` } },
+      );
+
+      let authMessage: {
+        attachmentKey: string | null;
+        conversationStaffId: string | null;
+        createdAtMs: number | null;
+      } | null = null;
+
+      if (msgRes.ok) {
+        const msgJson = (await msgRes.json()) as {
+          fields?: {
+            attachment_key?: { stringValue?: string };
+            conversation_staff_id?: { stringValue?: string };
+            created_at?: { timestampValue?: string; stringValue?: string };
+          };
+        };
+        const createdStr =
+          msgJson.fields?.created_at?.timestampValue ?? msgJson.fields?.created_at?.stringValue ?? null;
+        authMessage = {
+          attachmentKey: msgJson.fields?.attachment_key?.stringValue ?? null,
+          conversationStaffId: msgJson.fields?.conversation_staff_id?.stringValue ?? null,
+          createdAtMs: createdStr ? Date.parse(createdStr) : null,
+        };
+      } else if (msgRes.status !== 404) {
+        return json({ error: `Failed to verify message access (${msgRes.status})` }, 502, origin);
+      }
+
+      const authCheck = authorizeMediaAccess({
+        role,
+        uid,
+        requestedKey: key,
+        message: authMessage,
+      });
+      if (!authCheck.allowed) {
+        return json({ error: authCheck.error }, authCheck.status, origin);
       }
 
       const supabaseUrl = env.SUPABASE_URL.replace(/\/+$/, "");
@@ -217,10 +424,547 @@ export default {
         status: 200,
         headers: {
           "Content-Type": mediaRes.headers.get("Content-Type") ?? "application/octet-stream",
-          "Cache-Control": "private, max-age=3600",
+          "Cache-Control": "private, max-age=300",
           ...corsHeaders(origin),
         },
       });
+    }
+
+    if (request.method === "GET" && url.pathname === "/ai/inspect-sheet") {
+      if (role !== "owner") {
+        return json({ error: "Owner privileges required." }, 403, origin);
+      }
+      if (!env.GOOGLE_SERVICE_ACCOUNT_JSON || !env.GOOGLE_SPREADSHEET_ID) {
+        return json({ error: "GOOGLE_SERVICE_ACCOUNT_JSON or GOOGLE_SPREADSHEET_ID not configured." }, 503, origin);
+      }
+      try {
+        const googleToken = await getGoogleAccessToken(env.GOOGLE_SERVICE_ACCOUNT_JSON, [
+          "https://www.googleapis.com/auth/spreadsheets.readonly",
+        ]);
+        const inspection = await inspectWorkbookStructure({
+          accessToken: googleToken,
+          spreadsheetId: env.GOOGLE_SPREADSHEET_ID,
+        });
+        return json({ ok: true, inspection }, 200, origin);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Sheet inspection failed";
+        const code = msg.startsWith("INVALID_SERVICE_ACCOUNT_SECRET")
+          ? "INVALID_SERVICE_ACCOUNT_SECRET"
+          : msg.startsWith("GOOGLE_OAUTH_FAILED")
+            ? "GOOGLE_OAUTH_FAILED"
+            : msg.startsWith("SHEETS_METADATA_ERROR")
+              ? "SHEETS_METADATA_ERROR"
+              : "SHEET_INSPECT_ERROR";
+        return json({ error: msg, code }, 502, origin);
+      }
+    }
+
+    if (request.method === "POST" && url.pathname === "/ai/process") {
+      const body = (await request.json().catch(() => ({}))) as { messageId?: string };
+      const messageId = body.messageId?.trim();
+      if (!messageId) {
+        return json({ error: "Missing messageId" }, 400, origin);
+      }
+
+      if (!env.GOOGLE_SERVICE_ACCOUNT_JSON) {
+        return json({ error: "GOOGLE_SERVICE_ACCOUNT_JSON secret is not configured." }, 503, origin);
+      }
+
+      const googleToken = await getGoogleAccessToken(env.GOOGLE_SERVICE_ACCOUNT_JSON, [
+        "https://www.googleapis.com/auth/datastore",
+        "https://www.googleapis.com/auth/spreadsheets",
+      ]);
+      const idempotencyKey = `ops_msg_${messageId}`;
+
+      // Recovery check: if Sheets write already succeeded in a prior crashed run, recover Firestore safely
+      const existingLedger = await readLedgerEntry({
+        projectId: env.FIREBASE_PROJECT_ID,
+        accessToken: googleToken,
+        idempotencyKey,
+      });
+      if (existingLedger.found) {
+        if (existingLedger.status === "writing") {
+          await updateFirestoreMessageAiFields({
+            projectId: env.FIREBASE_PROJECT_ID,
+            token: googleToken,
+            messageId,
+            fields: {
+              ai_status: "needs_review",
+              ai_error: "Previous spreadsheet write may have been interrupted; verify sheet before approving.",
+              ai_updated_at: new Date(),
+            },
+          });
+          return json({ ok: true, status: "needs_review", idempotent: true }, 200, origin);
+        }
+        await updateFirestoreMessageAiFields({
+          projectId: env.FIREBASE_PROJECT_ID,
+          token: googleToken,
+          messageId,
+          fields: {
+            ai_status: "logged",
+            ai_sheet_ref: {
+              sheet: existingLedger.sheet ?? "",
+              rowNumbers: existingLedger.rowNumbers ?? [],
+              idempotencyKey,
+            },
+            ai_error: null,
+            ai_updated_at: new Date(),
+          },
+        });
+        return json({ ok: true, status: "logged", recovered: true, idempotent: true }, 200, origin);
+      }
+
+      const lock = await acquireAiProcessingLock({
+        projectId: env.FIREBASE_PROJECT_ID,
+        accessToken: googleToken,
+        messageId,
+      });
+
+      if (!lock.acquired) {
+        if (lock.reason === "not_found") {
+          return json({ error: "Message not found" }, 404, origin);
+        }
+        return json({ ok: true, status: lock.reason, idempotent: true }, 200, origin);
+      }
+
+      // Server-side guard: owner replies to staff must never enter the AI/Sheets pipeline
+      if (lock.message.senderRole === "owner" && lock.message.recipientId) {
+        await updateFirestoreMessageAiFields({
+          projectId: env.FIREBASE_PROJECT_ID,
+          token: googleToken,
+          messageId,
+          fields: {
+            ai_status: "ignored",
+            ai_error: null,
+            ai_updated_at: new Date(),
+          },
+        }).catch(() => {});
+        return json({ ok: true, status: "ignored", reason: "owner_reply" }, 200, origin);
+      }
+
+      if (!env.GEMINI_API_KEY) {
+        await updateFirestoreMessageAiFields({
+          projectId: env.FIREBASE_PROJECT_ID,
+          token: googleToken,
+          messageId,
+          fields: {
+            ai_status: "failed",
+            ai_error: "GEMINI_API_KEY secret is not configured on the Worker.",
+            ai_updated_at: new Date(),
+          },
+        }).catch(() => {});
+        return json({ error: "GEMINI_API_KEY secret is not configured." }, 503, origin);
+      }
+
+      try {
+        let textBody = lock.message.body;
+        const attachmentKey = lock.message.attachmentKey;
+        const messageType = lock.message.messageType;
+        let savedTranscript = lock.message.aiTranscript;
+        let uncertainSpans = lock.message.transcriptUncertainSpans;
+        let mediaBytes: ArrayBuffer | null = null;
+        let mediaMime: string | null = null;
+
+        // Stage 1: Dedicated Voice-Note Transcription (reuses existing attachment_key; never re-transcribes if completed)
+        if (messageType === "voice") {
+          if (lock.message.transcriptStatus !== "completed" || !savedTranscript) {
+            if (!attachmentKey || !attachmentKey.startsWith("ops-media/")) {
+              throw new Error("Voice message is missing valid attachment_key.");
+            }
+            const supabaseUrl = env.SUPABASE_URL.replace(/\/+$/, "");
+            const bucket = env.SUPABASE_BUCKET || "ops-chat-media";
+            const mediaRes = await fetch(
+              `${supabaseUrl}/storage/v1/object/authenticated/${bucket}/${attachmentKey}`,
+              {
+                headers: {
+                  Authorization: `Bearer ${env.SUPABASE_SERVICE_ROLE_KEY}`,
+                  apikey: env.SUPABASE_SERVICE_ROLE_KEY,
+                },
+              },
+            );
+            if (!mediaRes.ok) {
+              throw new Error(`Failed to retrieve private audio (${mediaRes.status}).`);
+            }
+            const audioMime = mediaRes.headers.get("Content-Type")?.split(";")[0]?.trim() || "audio/wav";
+            const audioBytes = await mediaRes.arrayBuffer();
+
+            try {
+              const tRes = await transcribeVoiceAudio({
+                apiKey: env.GEMINI_API_KEY,
+                mediaBytes: audioBytes,
+                mediaMime: audioMime,
+              });
+              savedTranscript = tRes.transcript;
+              uncertainSpans = tRes.uncertain_segments ?? [];
+
+              await updateFirestoreMessageAiFields({
+                projectId: env.FIREBASE_PROJECT_ID,
+                token: googleToken,
+                messageId,
+                fields: {
+                  ai_transcript: savedTranscript,
+                  transcript_status: "completed",
+                  transcript_language: tRes.language,
+                  transcript_confidence: tRes.confidence,
+                  transcript_uncertain_spans: uncertainSpans,
+                  transcript_error: null,
+                  ai_updated_at: new Date(),
+                },
+              });
+            } catch (tErr) {
+              const tMsg = tErr instanceof Error ? tErr.message : "Audio transcription failed.";
+              await updateFirestoreMessageAiFields({
+                projectId: env.FIREBASE_PROJECT_ID,
+                token: googleToken,
+                messageId,
+                fields: {
+                  transcript_status: "failed",
+                  transcript_error: tMsg,
+                  ai_status: "failed",
+                  ai_error: `Transcription failed: ${tMsg}`,
+                  ai_updated_at: new Date(),
+                },
+              }).catch(() => {});
+              return json({ error: tMsg, stage: "transcription" }, 500, origin);
+            }
+          }
+          // Stage 2 uses the saved transcript (never re-sends audio)
+          textBody = savedTranscript;
+        } else if (attachmentKey && attachmentKey.startsWith("ops-media/")) {
+          const supabaseUrl = env.SUPABASE_URL.replace(/\/+$/, "");
+          const bucket = env.SUPABASE_BUCKET || "ops-chat-media";
+          const mediaRes = await fetch(
+            `${supabaseUrl}/storage/v1/object/authenticated/${bucket}/${attachmentKey}`,
+            {
+              headers: {
+                Authorization: `Bearer ${env.SUPABASE_SERVICE_ROLE_KEY}`,
+                apikey: env.SUPABASE_SERVICE_ROLE_KEY,
+              },
+            },
+          );
+          if (mediaRes.ok) {
+            mediaMime = mediaRes.headers.get("Content-Type")?.split(";")[0]?.trim() ?? null;
+            mediaBytes = await mediaRes.arrayBuffer();
+          }
+        }
+
+        // Stage 2: Hindi / English / Hinglish Business Extraction
+        const extraction = await callGemini25Flash({
+          apiKey: env.GEMINI_API_KEY,
+          text: textBody,
+          mediaBytes,
+          mediaMime,
+        });
+        if (savedTranscript && !extraction.transcript) {
+          extraction.transcript = savedTranscript;
+        }
+
+        let effectiveExtraction = extraction;
+        let effectiveIdempotencyKey = idempotencyKey;
+        let resolvedOriginalMessageId: string | null = null;
+
+        let validation = validateExtractionForSheet(effectiveExtraction, { uncertainSpans });
+        if (!validation.valid && validation.status === "needs_review" && extraction.category === "TOOLING") {
+          const ctx = await findAndResolvePendingToolingContext({
+            projectId: env.FIREBASE_PROJECT_ID,
+            accessToken: googleToken,
+            currentMessageId: messageId,
+            replyExtraction: extraction,
+          });
+          if (ctx.status === "resolved") {
+            effectiveExtraction = ctx.mergedExtraction;
+            effectiveIdempotencyKey = `ops_msg_${ctx.originalMessageId}`;
+            resolvedOriginalMessageId = ctx.originalMessageId;
+            validation = validateExtractionForSheet(effectiveExtraction, { uncertainSpans });
+          } else if (ctx.status === "ambiguous" || ctx.status === "still_incomplete") {
+            validation = { valid: false, status: "needs_review", reason: ctx.reason };
+          }
+        }
+
+        if (!validation.valid) {
+          await updateFirestoreMessageAiFields({
+            projectId: env.FIREBASE_PROJECT_ID,
+            token: googleToken,
+            messageId,
+            fields: {
+              ai_status: validation.status,
+              ai_category: effectiveExtraction.category,
+              ai_transcript: effectiveExtraction.transcript ?? null,
+              ai_summary: effectiveExtraction.summary,
+              ai_extracted: effectiveExtraction,
+              ai_error: validation.status === "ignored" ? null : validation.reason,
+              ai_updated_at: new Date(),
+            },
+          });
+          return json({ ok: true, status: validation.status, extraction: effectiveExtraction }, 200, origin);
+        }
+
+        if (!env.GOOGLE_SPREADSHEET_ID) {
+          await updateFirestoreMessageAiFields({
+            projectId: env.FIREBASE_PROJECT_ID,
+            token: googleToken,
+            messageId,
+            fields: {
+              ai_status: "needs_review",
+              ai_category: effectiveExtraction.category,
+              ai_transcript: effectiveExtraction.transcript ?? null,
+              ai_summary: effectiveExtraction.summary,
+              ai_extracted: effectiveExtraction,
+              ai_error: "GOOGLE_SPREADSHEET_ID not configured.",
+              ai_updated_at: new Date(),
+            },
+          });
+          return json({ ok: true, status: "needs_review", extraction: effectiveExtraction }, 200, origin);
+        }
+
+        if (resolvedOriginalMessageId) {
+          const prevLedger = await readLedgerEntry({
+            projectId: env.FIREBASE_PROJECT_ID,
+            accessToken: googleToken,
+            idempotencyKey: effectiveIdempotencyKey,
+          });
+          if (prevLedger.found) {
+            await updateFirestoreMessageAiFields({
+              projectId: env.FIREBASE_PROJECT_ID,
+              token: googleToken,
+              messageId,
+              fields: {
+                ai_status: "ignored",
+                ai_error: `Already resolved pending tooling entry (${resolvedOriginalMessageId}).`,
+                ai_updated_at: new Date(),
+              },
+            });
+            return json({ ok: true, status: "ignored", idempotent: true }, 200, origin);
+          }
+        }
+
+        await writeLedgerEntry({
+          projectId: env.FIREBASE_PROJECT_ID,
+          accessToken: googleToken,
+          idempotencyKey: effectiveIdempotencyKey,
+          messageId: resolvedOriginalMessageId ?? messageId,
+          status: "writing",
+          sheet: effectiveExtraction.category,
+          rowNumbers: [],
+        });
+
+        const writeResult = await writeTransactionToSheet({
+          accessToken: googleToken,
+          spreadsheetId: env.GOOGLE_SPREADSHEET_ID,
+          idempotencyKey: effectiveIdempotencyKey,
+          extraction: effectiveExtraction,
+        });
+
+        if (!writeResult.written) {
+          await updateFirestoreMessageAiFields({
+            projectId: env.FIREBASE_PROJECT_ID,
+            token: googleToken,
+            messageId,
+            fields: {
+              ai_status: "needs_review",
+              ai_category: effectiveExtraction.category,
+              ai_transcript: effectiveExtraction.transcript ?? null,
+              ai_summary: effectiveExtraction.summary,
+              ai_extracted: effectiveExtraction,
+              ai_error: writeResult.needsReviewReason,
+              ai_updated_at: new Date(),
+            },
+          });
+          return json({ ok: true, status: "needs_review", extraction: effectiveExtraction }, 200, origin);
+        }
+
+        await writeLedgerEntry({
+          projectId: env.FIREBASE_PROJECT_ID,
+          accessToken: googleToken,
+          idempotencyKey: effectiveIdempotencyKey,
+          messageId: resolvedOriginalMessageId ?? messageId,
+          status: "written",
+          sheet: writeResult.sheet,
+          rowNumbers: writeResult.rowNumbers,
+        });
+
+        if (resolvedOriginalMessageId) {
+          // Preserve original pending message audit history and record resolution explicitly.
+          await updateFirestoreMessageAiFields({
+            projectId: env.FIREBASE_PROJECT_ID,
+            token: googleToken,
+            messageId: resolvedOriginalMessageId,
+            fields: {
+              ai_status: "logged",
+              ai_category: effectiveExtraction.category,
+              ai_summary: effectiveExtraction.summary,
+              ai_extracted: effectiveExtraction,
+              ai_sheet_ref: {
+                sheet: writeResult.sheet,
+                rowNumbers: writeResult.rowNumbers,
+                idempotencyKey: effectiveIdempotencyKey,
+              },
+              ai_error: null,
+              ai_resolved_by_message_id: messageId,
+              ai_updated_at: new Date(),
+            },
+          });
+          await updateFirestoreMessageAiFields({
+            projectId: env.FIREBASE_PROJECT_ID,
+            token: googleToken,
+            messageId,
+            fields: {
+              ai_status: "ignored",
+              ai_category: effectiveExtraction.category,
+              ai_summary: `Resolved pending tooling entry: ${effectiveExtraction.summary}`,
+              ai_error: null,
+              ai_updated_at: new Date(),
+            },
+          });
+          return json({ ok: true, status: "logged", resolvedOriginalMessageId, sheetRef: writeResult, extraction: effectiveExtraction }, 200, origin);
+        }
+
+        await updateFirestoreMessageAiFields({
+          projectId: env.FIREBASE_PROJECT_ID,
+          token: googleToken,
+          messageId,
+          fields: {
+            ai_status: "logged",
+            ai_category: effectiveExtraction.category,
+            ai_transcript: effectiveExtraction.transcript ?? null,
+            ai_summary: effectiveExtraction.summary,
+            ai_extracted: effectiveExtraction,
+            ai_sheet_ref: {
+              sheet: writeResult.sheet,
+              rowNumbers: writeResult.rowNumbers,
+              idempotencyKey: effectiveIdempotencyKey,
+            },
+            ai_error: null,
+            ai_updated_at: new Date(),
+          },
+        });
+        return json({ ok: true, status: "logged", sheetRef: writeResult, extraction: effectiveExtraction }, 200, origin);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "AI processing failed";
+        await updateFirestoreMessageAiFields({
+          projectId: env.FIREBASE_PROJECT_ID,
+          token: googleToken,
+          messageId,
+          fields: {
+            ai_status: "failed",
+            ai_error: msg,
+            ai_updated_at: new Date(),
+          },
+        }).catch(() => {});
+        return json({ error: msg }, 500, origin);
+      }
+    }
+
+    if (request.method === "POST" && url.pathname === "/ai/review") {
+      if (role !== "owner") {
+        return json({ error: "Owner privileges required." }, 403, origin);
+      }
+      if (!env.GOOGLE_SERVICE_ACCOUNT_JSON || !env.GOOGLE_SPREADSHEET_ID) {
+        return json({ error: "Google credentials or spreadsheet ID not configured." }, 503, origin);
+      }
+
+      const body = (await request.json().catch(() => ({}))) as {
+        messageId?: string;
+        decision?: "approve" | "reject";
+        extraction?: AiExtractionResult;
+      };
+      const messageId = body.messageId?.trim();
+      if (!messageId || (body.decision !== "approve" && body.decision !== "reject")) {
+        return json({ error: "Missing messageId or valid decision (approve/reject)." }, 400, origin);
+      }
+
+      const googleToken = await getGoogleAccessToken(env.GOOGLE_SERVICE_ACCOUNT_JSON, [
+        "https://www.googleapis.com/auth/datastore",
+        "https://www.googleapis.com/auth/spreadsheets",
+      ]);
+
+      if (body.decision === "reject") {
+        await updateFirestoreMessageAiFields({
+          projectId: env.FIREBASE_PROJECT_ID,
+          token: googleToken,
+          messageId,
+          fields: {
+            ai_status: "ignored",
+            ai_error: "Rejected by owner",
+            ai_updated_at: new Date(),
+          },
+        });
+        return json({ ok: true, status: "ignored" }, 200, origin);
+      }
+
+      if (!body.extraction) {
+        return json({ error: "Missing extraction payload to approve." }, 400, origin);
+      }
+
+      const idempotencyKey = `ops_msg_${messageId}`;
+      const existingLedger = await readLedgerEntry({
+        projectId: env.FIREBASE_PROJECT_ID,
+        accessToken: googleToken,
+        idempotencyKey,
+      });
+      if (existingLedger.found) {
+        await updateFirestoreMessageAiFields({
+          projectId: env.FIREBASE_PROJECT_ID,
+          token: googleToken,
+          messageId,
+          fields: {
+            ai_status: "logged",
+            ai_sheet_ref: {
+              sheet: existingLedger.sheet ?? "",
+              rowNumbers: existingLedger.rowNumbers ?? [],
+              idempotencyKey,
+            },
+            ai_error: null,
+            ai_updated_at: new Date(),
+          },
+        });
+        return json({ ok: true, status: "logged", idempotent: true }, 200, origin);
+      }
+
+      const validation = validateExtractionForSheet(body.extraction);
+      if (!validation.valid) {
+        return json({ error: validation.reason }, 400, origin);
+      }
+
+      const writeResult = await writeTransactionToSheet({
+        accessToken: googleToken,
+        spreadsheetId: env.GOOGLE_SPREADSHEET_ID,
+        idempotencyKey,
+        extraction: body.extraction,
+      });
+      if (!writeResult.written) {
+        return json({ error: writeResult.needsReviewReason }, 400, origin);
+      }
+
+      await writeLedgerEntry({
+        projectId: env.FIREBASE_PROJECT_ID,
+        accessToken: googleToken,
+        idempotencyKey,
+        messageId,
+        status: "written",
+        sheet: writeResult.sheet,
+        rowNumbers: writeResult.rowNumbers,
+      });
+
+      await updateFirestoreMessageAiFields({
+        projectId: env.FIREBASE_PROJECT_ID,
+        token: googleToken,
+        messageId,
+        fields: {
+          ai_status: "logged",
+          ai_category: body.extraction.category,
+          ai_summary: body.extraction.summary,
+          ai_extracted: body.extraction,
+          ai_sheet_ref: {
+            sheet: writeResult.sheet,
+            rowNumbers: writeResult.rowNumbers,
+            idempotencyKey,
+          },
+          ai_error: null,
+          ai_updated_at: new Date(),
+        },
+      });
+      return json({ ok: true, status: "logged", sheetRef: writeResult }, 200, origin);
     }
 
     return json({ error: "Not found" }, 404, origin);

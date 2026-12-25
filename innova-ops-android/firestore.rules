@@ -20,22 +20,76 @@ service cloud.firestore {
       return isActiveStaff() && myProfile().role == 'owner';
     }
 
+    function isApprovedStaffTarget(staffUid) {
+      return staffUid is string
+        && exists(/databases/$(database)/documents/staff_profiles/$(staffUid))
+        && get(/databases/$(database)/documents/staff_profiles/$(staffUid)).data.is_active == true
+        && get(/databases/$(database)/documents/staff_profiles/$(staffUid)).data.approval_status == 'approved'
+        && get(/databases/$(database)/documents/staff_profiles/$(staffUid)).data.role == 'staff';
+    }
+
+    match /phone_registry/{phoneKey} {
+      // Private registry: staff cannot read, enumerate, create, or release numbers.
+      // Only the trusted Cloudflare Worker (Service Account) creates entries atomically.
+      allow read, create, update: if false;
+      allow delete: if isActiveOwner();
+    }
+
+    match /owner_devices/{deviceId} {
+      // Private owner FCM device tokens for push notifications (supports multiple owner devices).
+      allow read, create, update, delete: if isActiveOwner();
+    }
+
     match /staff_profiles/{userId} {
       allow read: if isSignedIn() && (request.auth.uid == userId || isActiveOwner());
-      allow create: if isSignedIn()
-        && request.auth.uid == userId
-        && request.resource.data.id == request.auth.uid
-        && request.resource.data.role == 'staff'
-        && request.resource.data.is_active == false
-        && request.resource.data.approval_status == 'pending';
+      // All staff registrations must go through the trusted Cloudflare Worker (POST /staff/register).
+      allow create: if false;
       allow update, delete: if isActiveOwner();
     }
 
     match /ops_messages/{messageId} {
-      allow read: if isActiveStaff();
+      // Owners see all messages permanently (including legacy owner messages).
+      // Staff see ONLY their own conversation messages created within the last 24 hours (server time).
+      allow read: if isActiveOwner() || (
+        isActiveStaff()
+        && resource.data.conversation_staff_id == request.auth.uid
+        && resource.data.created_at > request.time - duration.value(24, 'h')
+      );
+
       allow create: if isActiveStaff()
-        && request.resource.data.sender_id == request.auth.uid;
-      allow update, delete: if isActiveOwner();
+        && request.resource.data.sender_id == request.auth.uid
+        && request.resource.data.created_at == request.time
+        && (
+          // Staff sending to owner: must tag their own conversation_staff_id and cannot forge owner role
+          (
+            !isActiveOwner()
+            && request.resource.data.sender_role == 'staff'
+            && request.resource.data.conversation_staff_id == request.auth.uid
+          )
+          // Owner replying to a specific approved staff member
+          || (
+            isActiveOwner()
+            && request.resource.data.sender_role == 'owner'
+            && isApprovedStaffTarget(request.resource.data.conversation_staff_id)
+            && request.resource.data.recipient_id == request.resource.data.conversation_staff_id
+          )
+          // Owner general AI entry (owner-only, invisible to staff, eligible for AI processing)
+          || (
+            isActiveOwner()
+            && request.resource.data.sender_role == 'owner'
+            && (!('conversation_staff_id' in request.resource.data) || request.resource.data.conversation_staff_id == null)
+            && (!('recipient_id' in request.resource.data) || request.resource.data.recipient_id == null)
+          )
+        )
+        && (!('ai_status' in request.resource.data) || request.resource.data.ai_status in ['idle', 'processing', null])
+        && (!('ai_transcript' in request.resource.data) || request.resource.data.ai_transcript == null)
+        && (!('ai_category' in request.resource.data) || request.resource.data.ai_category == null)
+        && (!('ai_summary' in request.resource.data) || request.resource.data.ai_summary == null)
+        && (!('ai_sheet_ref' in request.resource.data) || request.resource.data.ai_sheet_ref == null);
+
+      // Only the trusted Cloudflare Worker (via Service Account) may update AI fields.
+      allow update: if false;
+      allow delete: if isActiveOwner();
     }
   }
 }

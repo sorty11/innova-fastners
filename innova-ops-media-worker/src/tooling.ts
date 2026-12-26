@@ -84,6 +84,19 @@ export function normalizeToolingAction(raw: string | null | undefined): ToolingA
 
 const VALID_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
+export function isValidCalendarDate(raw: string | null | undefined): boolean {
+  if (!raw || typeof raw !== "string") return false;
+  const s = raw.trim();
+  if (!VALID_DATE_RE.test(s)) return false;
+  const [y, m, d] = s.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return (
+    dt.getUTCFullYear() === y &&
+    dt.getUTCMonth() === m - 1 &&
+    dt.getUTCDate() === d
+  );
+}
+
 function cleanKey(raw: string): string {
   return raw
     .trim()
@@ -246,11 +259,18 @@ export function validateToolingExtraction(extraction: AiExtractionResult): Tooli
     }
 
     const dateStr = String(ev.date ?? fallbackDate).trim();
-    if (!VALID_DATE_RE.test(dateStr)) {
+    if (!dateStr) {
       return {
         valid: false,
         status: "needs_review",
-        reason: `Tooling event #${i + 1} has missing or invalid replacement date (expected YYYY-MM-DD).`,
+        reason: "Which date was this tool changed? Please share the date (YYYY-MM-DD).",
+      };
+    }
+    if (!isValidCalendarDate(dateStr)) {
+      return {
+        valid: false,
+        status: "needs_review",
+        reason: `Tooling event #${i + 1} has invalid replacement date "${dateStr}" (expected a valid YYYY-MM-DD date).`,
       };
     }
 
@@ -300,12 +320,31 @@ export function mergePendingToolingClarification(params: {
   const pTool = normalizeToolingTool(pEv.tool);
   const pAction = pEv.action && String(pEv.action).trim() ? normalizeToolingAction(pEv.action) : null;
 
+  const pendingDateCandidate =
+    typeof pEv.date === "string" && pEv.date.trim()
+      ? pEv.date.trim()
+      : typeof params.pending.extracted?.date === "string" && params.pending.extracted.date.trim()
+        ? params.pending.extracted.date.trim()
+        : null;
+  const replyDateCandidate =
+    typeof rEv.date === "string" && rEv.date.trim()
+      ? rEv.date.trim()
+      : typeof params.reply.extracted?.date === "string" && params.reply.extracted.date.trim()
+        ? params.reply.extracted.date.trim()
+        : null;
+  // Never overwrite an already-valid date; allow reply date to fill missing OR invalid pending date.
+  const mergedDate = isValidCalendarDate(pendingDateCandidate)
+    ? pendingDateCandidate
+    : isValidCalendarDate(replyDateCandidate)
+      ? replyDateCandidate
+      : (replyDateCandidate ?? pendingDateCandidate ?? null);
+
   // Never overwrite already-valid fields from the pending event.
   const mergedEvent: ToolingEventInput = {
     machine: pMachine ?? (rEv.machine ?? pEv.machine ?? null),
     tool: pTool ?? (rEv.tool ?? pEv.tool ?? null),
     action: pAction ?? (rEv.action ?? pEv.action ?? "REPLACED"),
-    date: pEv.date ?? (params.pending.extracted?.date as string | undefined) ?? rEv.date ?? (params.reply.extracted?.date as string | undefined) ?? null,
+    date: mergedDate,
     tool_serial: pEv.tool_serial || rEv.tool_serial || null,
     tool_description: pEv.tool_description || rEv.tool_description || null,
     notes: [pEv.notes, rEv.notes].filter(Boolean).join(" | ") || null,

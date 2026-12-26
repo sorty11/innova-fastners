@@ -664,7 +664,14 @@ export default {
         let resolvedOriginalMessageId: string | null = null;
 
         let validation = validateExtractionForSheet(effectiveExtraction, { uncertainSpans });
-        if (!validation.valid && validation.status === "needs_review" && extraction.category === "TOOLING") {
+        const hasReplyDateOnly =
+          extraction.category === "general_chat" &&
+          typeof extraction.extracted?.date === "string" &&
+          extraction.extracted.date.trim().length > 0;
+        if (
+          !validation.valid &&
+          ((validation.status === "needs_review" && extraction.category === "TOOLING") || hasReplyDateOnly)
+        ) {
           const ctx = await findAndResolvePendingToolingContext({
             projectId: env.FIREBASE_PROJECT_ID,
             accessToken: googleToken,

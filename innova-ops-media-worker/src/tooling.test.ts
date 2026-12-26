@@ -4,6 +4,7 @@ import { validateExtractionForSheet } from "./validation";
 import {
   findAndResolvePendingToolingContext,
   formatIstDisplayTimestamp,
+  isValidCalendarDate,
   mergePendingToolingClarification,
   normalizeToolingAction,
   normalizeToolingMachine,
@@ -548,5 +549,95 @@ describe("Innova Ops TOOLING Matrix Integration", () => {
       },
     });
     expect(repairWithNote).toEqual({ valid: true });
+  });
+
+  it("handles missing, valid, and invalid replacement dates without inventing today's date", () => {
+    expect(isValidCalendarDate("2026-12-26")).toBe(true);
+    expect(isValidCalendarDate("2026-02-31")).toBe(false);
+    expect(isValidCalendarDate("2026-13-01")).toBe(false);
+    expect(isValidCalendarDate("26-12-2026")).toBe(false);
+    expect(isValidCalendarDate("")).toBe(false);
+    expect(isValidCalendarDate(null)).toBe(false);
+
+    // 1. Exact reported case: "header 1 second punch change" with no date
+    const missingDate: AiExtractionResult = {
+      category: "TOOLING",
+      transcript: "header 1 second punch change",
+      summary: "Header 1 second punch changed",
+      confidence: 0.92,
+      missing_or_uncertain_fields: ["date"],
+      extracted: {
+        date: null,
+        tooling_events: [{ machine: "HEADER 1", tool: "2ND PUNCH", action: "CHANGED", date: null }],
+      },
+    };
+    expect(validateExtractionForSheet(missingDate)).toEqual({
+      valid: false,
+      status: "needs_review",
+      reason: "Which date was this tool changed? Please share the date (YYYY-MM-DD).",
+    });
+
+    // 2. Invalid date format
+    const badFormat: AiExtractionResult = {
+      ...missingDate,
+      missing_or_uncertain_fields: [],
+      extracted: {
+        date: "26-12-2026",
+        tooling_events: [{ machine: "HEADER 1", tool: "2ND PUNCH", action: "CHANGED", date: "26-12-2026" }],
+      },
+    };
+    expect(validateExtractionForSheet(badFormat)).toEqual({
+      valid: false,
+      status: "needs_review",
+      reason: 'Tooling event #1 has invalid replacement date "26-12-2026" (expected a valid YYYY-MM-DD date).',
+    });
+
+    // 3. Impossible calendar date
+    const impossibleDate: AiExtractionResult = {
+      ...missingDate,
+      missing_or_uncertain_fields: [],
+      extracted: {
+        date: "2026-02-31",
+        tooling_events: [{ machine: "HEADER 1", tool: "2ND PUNCH", action: "CHANGED", date: "2026-02-31" }],
+      },
+    };
+    expect(validateExtractionForSheet(impossibleDate)).toEqual({
+      valid: false,
+      status: "needs_review",
+      reason: 'Tooling event #1 has invalid replacement date "2026-02-31" (expected a valid YYYY-MM-DD date).',
+    });
+
+    // 4. Multi-turn reply with valid date resolves pending missing-date entry
+    const dateReply: AiExtractionResult = {
+      category: "general_chat",
+      transcript: "2026-12-26",
+      summary: "Date clarification",
+      confidence: 0.9,
+      missing_or_uncertain_fields: [],
+      extracted: { date: "2026-12-26" },
+    };
+    const mergedFromMissing = mergePendingToolingClarification({
+      pending: missingDate,
+      reply: dateReply,
+    });
+    expect(validateExtractionForSheet(mergedFromMissing)).toEqual({ valid: true });
+    expect((mergedFromMissing.extracted.tooling_events as Array<Record<string, unknown>>)[0]).toMatchObject({
+      machine: "HEADER 1",
+      tool: "2ND PUNCH",
+      action: "CHANGED",
+      date: "2026-12-26",
+    });
+
+    // 5. Multi-turn reply with valid date replaces invalid pending date without overwriting machine/tool
+    const mergedFromInvalid = mergePendingToolingClarification({
+      pending: impossibleDate,
+      reply: dateReply,
+    });
+    expect(validateExtractionForSheet(mergedFromInvalid)).toEqual({ valid: true });
+    expect((mergedFromInvalid.extracted.tooling_events as Array<Record<string, unknown>>)[0]).toMatchObject({
+      machine: "HEADER 1",
+      tool: "2ND PUNCH",
+      date: "2026-12-26",
+    });
   });
 });

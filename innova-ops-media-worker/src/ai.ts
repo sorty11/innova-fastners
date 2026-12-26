@@ -6,6 +6,9 @@ export interface AiEnv {
   GEMINI_API_KEY?: string;
   GOOGLE_SPREADSHEET_ID?: string;
   GOOGLE_SERVICE_ACCOUNT_JSON?: string;
+  ALERT_LARGE_TX_THRESHOLD?: string;
+  ALERT_SALARY_THRESHOLD?: string;
+  ALERT_MAX_RATE?: string;
 }
 
 export type AiCategory =
@@ -42,6 +45,7 @@ Workers may speak informally with rural/regional accents, pauses, repetitions, f
 
 Contextual factory & business vocabulary:
 HEADER 1-7, HEADER 1 SDS, ROLLING 1-6, ROLLING 1 SDS, POINTING MACHINE, 1st/first punch, 2nd/second punch, casing, pin, die, die pin, cutter, wire die, finger, rolling die, SDS point die, badla/badli/badal diya/बदलला/बदलली, repair/रिपेअर, adjust/setting, BOX, KGS, MTS, drywall screws, gypsum, wire, tooling, payment, udhaar, advance, kharch, bhada, hamli, chai nashta, diesel, transport, salary, present, absent, half day, cash, bank, UPI.
+Common Indian marketplaces, brands & payment apps: Blinkit (do NOT confuse "Blinkit order" with "blanket order"), Zepto, Swiggy Instamart, Zomato, BigBasket, Amazon, Flipkart, Meesho, IndiaMART, PhonePe, Paytm, GPay, Fevicol, Taparia, Bosch, Hilti, Tata, Jindal.
 
 Rules:
 - Transcribe the EXACT spoken words faithfully in the speaker's natural language/script — preserve original meaning, numbers, currency, dates, names, machine numbers, quantities, units, and remarks/reasons.
@@ -118,6 +122,15 @@ Rules:
     - "Header 2 ka first punch adjust kiya" -> { "machine": "HEADER 2", "tool": "FIRST PUNCH", "action": "ADJUSTED" }
     - "Punch change hua" -> leave machine/tool null and add to "missing_or_uncertain_fields".
   - NEVER guess an unclear machine or generic tool (e.g., "punch" without 1st/2nd, or "casing" without specifying which casing). Leave it null and add to "missing_or_uncertain_fields".
+- Transaction direction & category rules (CRITICAL):
+  - Money paid/spent by the company = "Expense" (routine/marketplace/vendor) or "Purchase" (factory inventory/raw material).
+  - Consumer/quick-commerce marketplace orders (Blinkit, Zepto, Swiggy Instamart, Zomato, BigBasket) are ALWAYS "Expense" (direction: OUTGOING) unless explicitly stating raw material/inventory procurement or an incoming refund/payout.
+  - NEVER classify "Blinkit order 315 rupaye" as "Sales" merely because it contains the word "order".
+  - Money received from a customer ("Customer se 315 mile") = "PAYMENT_RECEIVED" (direction: INCOMING).
+  - Goods sold to a customer ("Customer ko 315 ka maal diya") = "Sales".
+  - Factory raw material / inventory procurement ("Factory ke liye raw material 5000 ka kharida") = "Purchase" (direction: OUTGOING).
+  - Supplier/vendor payment ("Supplier ko 5000 diye") = "Expense" (direction: OUTGOING), NEVER "PAYMENT_RECEIVED".
+- Do NOT confuse quick-commerce brand "Blinkit" with "blanket" when marketplace/order context is clear, and NEVER globally guess "Blinkit" if the speaker genuinely meant a physical blanket.
 - Classify casual greetings or non-business chatter as "general_chat".`;
 
 function arrayBufferToBase64(buf: ArrayBuffer): string {

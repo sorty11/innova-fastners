@@ -18,6 +18,8 @@ export type FirebaseChatMessage = {
   created_at: Timestamp | null;
   ai_status?: "idle" | "processing" | "logged" | "needs_review" | "ignored" | "failed" | null;
   ai_transcript?: string | null;
+  raw_transcript?: string | null;
+  normalized_transcript?: string | null;
   transcript_status?: "completed" | "failed" | null;
   transcript_language?: string | null;
   transcript_confidence?: number | null;
@@ -26,6 +28,13 @@ export type FirebaseChatMessage = {
   ai_summary?: string | null;
   ai_extracted?: Record<string, unknown> | null;
   ai_error?: string | null;
+  pending_fields?: string[] | null;
+  clarification_question?: string | null;
+  ledger_status?: "not_saved" | "saved" | "pending_info" | "conflict" | "failed" | null;
+  sheets_sync_status?: "not_synced" | "synced" | "pending_info" | "failed" | "skipped" | null;
+  alert_level?: "none" | "info" | "warning" | "red" | null;
+  alert_type?: string | null;
+  alert_reason?: string | null;
 };
 
 export type PendingStaffRequest = StaffProfile & {

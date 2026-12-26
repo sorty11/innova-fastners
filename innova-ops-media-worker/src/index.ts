@@ -18,6 +18,12 @@ import {
 } from "./staff-register";
 import { readLedgerEntry, writeLedgerEntry, writeTransactionToSheet } from "./sheets-writer";
 import { validateExtractionForSheet } from "./validation";
+import { evaluateOwnerAlert, resolveAlertThresholds } from "./alerts";
+import {
+  applyDirectionAndCategoryRules,
+  findAndResolvePendingGeneralContext,
+} from "./classification";
+import { normalizeTranscriptWithVocabulary } from "./vocabulary";
 
 export interface Env extends AiEnv {}
 
@@ -482,7 +488,7 @@ export default {
         accessToken: googleToken,
         idempotencyKey,
       });
-      if (existingLedger.found) {
+      if (existingLedger.found && existingLedger.status !== "pending_info" && existingLedger.status !== "sync_failed") {
         if (existingLedger.status === "writing") {
           await updateFirestoreMessageAiFields({
             projectId: env.FIREBASE_PROJECT_ID,
@@ -490,11 +496,16 @@ export default {
             messageId,
             fields: {
               ai_status: "needs_review",
-              ai_error: "Previous spreadsheet write may have been interrupted; verify sheet before approving.",
+              ledger_status: "conflict",
+              sheets_sync_status: "failed",
+              alert_level: "red",
+              alert_type: "duplicate_conflict",
+              alert_reason: "Previous spreadsheet write may have been interrupted; verify sheet before retrying.",
+              ai_error: "Previous spreadsheet write may have been interrupted; verify sheet before retrying.",
               ai_updated_at: new Date(),
             },
           });
-          return json({ ok: true, status: "needs_review", idempotent: true }, 200, origin);
+          return json({ ok: true, status: "needs_review", idempotent: true, alertLevel: "red" }, 200, origin);
         }
         await updateFirestoreMessageAiFields({
           projectId: env.FIREBASE_PROJECT_ID,
@@ -502,6 +513,9 @@ export default {
           messageId,
           fields: {
             ai_status: "logged",
+            ledger_status: "saved",
+            sheets_sync_status: "synced",
+            alert_level: "info",
             ai_sheet_ref: {
               sheet: existingLedger.sheet ?? "",
               rowNumbers: existingLedger.rowNumbers ?? [],
@@ -648,26 +662,58 @@ export default {
           }
         }
 
+        // Preserve raw transcript and apply context-aware Indian brand/marketplace normalization
+        const rawTranscriptText = savedTranscript ?? textBody ?? "";
+        const vocabNorm = normalizeTranscriptWithVocabulary(rawTranscriptText);
+        const textForExtraction = vocabNorm.normalizedTranscript || textBody;
+
         // Stage 2: Hindi / English / Hinglish Business Extraction
-        const extraction = await callGemini25Flash({
+        const rawExtraction = await callGemini25Flash({
           apiKey: env.GEMINI_API_KEY,
-          text: textBody,
+          text: textForExtraction,
           mediaBytes,
           mediaMime,
         });
-        if (savedTranscript && !extraction.transcript) {
-          extraction.transcript = savedTranscript;
+        if (rawTranscriptText && !rawExtraction.transcript) {
+          rawExtraction.transcript = rawTranscriptText;
         }
 
+        // Enforce deterministic transaction direction & category classification safety
+        const classified = applyDirectionAndCategoryRules(
+          vocabNorm.normalizedTranscript || rawTranscriptText,
+          rawExtraction,
+        );
+        const extraction = classified.extraction;
+
+        const alertThresholds = resolveAlertThresholds(env);
         let effectiveExtraction = extraction;
         let effectiveIdempotencyKey = idempotencyKey;
         let resolvedOriginalMessageId: string | null = null;
 
         let validation = validateExtractionForSheet(effectiveExtraction, { uncertainSpans });
+        if (vocabNorm.entityUncertain && vocabNorm.clarificationQuestion) {
+          validation = {
+            valid: false,
+            status: "needs_review",
+            reason: vocabNorm.clarificationQuestion,
+          };
+        } else if (classified.needsDirectionClarification && classified.clarificationQuestion) {
+          validation = {
+            valid: false,
+            status: "needs_review",
+            reason: classified.clarificationQuestion,
+          };
+        }
+
         const hasReplyDateOnly =
           extraction.category === "general_chat" &&
           typeof extraction.extracted?.date === "string" &&
           extraction.extracted.date.trim().length > 0;
+        const isShortEntityReply =
+          extraction.category === "general_chat" &&
+          /\b(blink\s*it|blanket|cash|upi|bank)\b/i.test(rawTranscriptText);
+        let partialUpdateOriginalId: string | null = null;
+
         if (
           !validation.valid &&
           ((validation.status === "needs_review" && extraction.category === "TOOLING") || hasReplyDateOnly)
@@ -688,7 +734,120 @@ export default {
           }
         }
 
+        // General non-Tooling pending_info clarification resolver (multi-turn safe, preserves original category & ID)
+        if (
+          !validation.valid &&
+          !resolvedOriginalMessageId &&
+          extraction.category !== "TOOLING" &&
+          (validation.status === "needs_review" || hasReplyDateOnly || isShortEntityReply)
+        ) {
+          const gCtx = await findAndResolvePendingGeneralContext({
+            projectId: env.FIREBASE_PROJECT_ID,
+            accessToken: googleToken,
+            currentMessageId: messageId,
+            replyExtraction: extraction,
+            replyText: vocabNorm.normalizedTranscript || rawTranscriptText,
+          });
+          if (gCtx.status === "resolved") {
+            effectiveExtraction = gCtx.mergedExtraction;
+            effectiveIdempotencyKey = `ops_msg_${gCtx.originalMessageId}`;
+            resolvedOriginalMessageId = gCtx.originalMessageId;
+            validation = validateExtractionForSheet(effectiveExtraction, { uncertainSpans });
+          } else if (gCtx.status === "still_incomplete") {
+            effectiveExtraction = gCtx.mergedExtraction;
+            effectiveIdempotencyKey = `ops_msg_${gCtx.originalMessageId}`;
+            partialUpdateOriginalId = gCtx.originalMessageId;
+            validation = { valid: false, status: "needs_review", reason: gCtx.reason };
+          } else if (gCtx.status === "ambiguous") {
+            validation = { valid: false, status: "needs_review", reason: gCtx.reason };
+          }
+        }
+
         if (!validation.valid) {
+          const isPendingInfo =
+            validation.status === "needs_review" && effectiveExtraction.category !== "general_chat";
+          const pendingFields = isPendingInfo
+            ? Array.from(
+                new Set([
+                  ...(effectiveExtraction.missing_or_uncertain_fields ?? []),
+                  ...vocabNorm.uncertainEntities,
+                ]),
+              )
+            : [];
+          const pendingAlert = evaluateOwnerAlert({
+            extraction: effectiveExtraction,
+            entityUncertain: vocabNorm.entityUncertain,
+            thresholds: alertThresholds,
+          });
+
+          // Persist available extracted data immediately in Firestore ledger without blocking on owner approval
+          if (isPendingInfo) {
+            await writeLedgerEntry({
+              projectId: env.FIREBASE_PROJECT_ID,
+              accessToken: googleToken,
+              idempotencyKey: effectiveIdempotencyKey,
+              messageId: partialUpdateOriginalId ?? resolvedOriginalMessageId ?? messageId,
+              status: "pending_info",
+              sheet: effectiveExtraction.category,
+              rowNumbers: [],
+              rawTranscript: vocabNorm.rawTranscript || null,
+              normalizedTranscript: vocabNorm.normalizedTranscript || null,
+              pendingFields,
+              alertLevel: pendingAlert.alertLevel,
+            }).catch(() => {});
+          }
+
+          if (partialUpdateOriginalId) {
+            // Update the original pending message with newly clarified fields (no duplicate transaction!)
+            await updateFirestoreMessageAiFields({
+              projectId: env.FIREBASE_PROJECT_ID,
+              token: googleToken,
+              messageId: partialUpdateOriginalId,
+              fields: {
+                ai_status: "needs_review",
+                ai_category: effectiveExtraction.category,
+                ai_summary: effectiveExtraction.summary,
+                ai_extracted: effectiveExtraction,
+                pending_fields: pendingFields,
+                clarification_question: validation.reason,
+                ledger_status: "pending_info",
+                sheets_sync_status: "pending_info",
+                alert_level: pendingAlert.alertLevel,
+                alert_type: pendingAlert.alertType,
+                alert_reason: pendingAlert.alertReason,
+                ai_error: validation.reason,
+                ai_updated_at: new Date(),
+              },
+            });
+            await updateFirestoreMessageAiFields({
+              projectId: env.FIREBASE_PROJECT_ID,
+              token: googleToken,
+              messageId,
+              fields: {
+                ai_status: "ignored",
+                ai_category: effectiveExtraction.category,
+                ai_summary: `Updated pending entry (${partialUpdateOriginalId}): awaiting remaining fields.`,
+                ledger_status: "not_saved",
+                sheets_sync_status: "skipped",
+                alert_level: "none",
+                ai_error: null,
+                ai_updated_at: new Date(),
+              },
+            });
+            return json(
+              {
+                ok: true,
+                status: "needs_review",
+                updatedOriginalMessageId: partialUpdateOriginalId,
+                pendingFields,
+                clarificationQuestion: validation.reason,
+                extraction: effectiveExtraction,
+              },
+              200,
+              origin,
+            );
+          }
+
           await updateFirestoreMessageAiFields({
             projectId: env.FIREBASE_PROJECT_ID,
             token: googleToken,
@@ -697,16 +856,41 @@ export default {
               ai_status: validation.status,
               ai_category: effectiveExtraction.category,
               ai_transcript: effectiveExtraction.transcript ?? null,
+              raw_transcript: vocabNorm.rawTranscript || null,
+              normalized_transcript: vocabNorm.normalizedTranscript || null,
               ai_summary: effectiveExtraction.summary,
               ai_extracted: effectiveExtraction,
+              pending_fields: pendingFields,
+              clarification_question: isPendingInfo ? validation.reason : null,
+              ledger_status: isPendingInfo ? "pending_info" : "not_saved",
+              sheets_sync_status: isPendingInfo ? "pending_info" : "skipped",
+              alert_level: validation.status === "ignored" ? "none" : pendingAlert.alertLevel,
+              alert_type: validation.status === "ignored" ? null : pendingAlert.alertType,
+              alert_reason: validation.status === "ignored" ? null : pendingAlert.alertReason,
               ai_error: validation.status === "ignored" ? null : validation.reason,
               ai_updated_at: new Date(),
             },
           });
-          return json({ ok: true, status: validation.status, extraction: effectiveExtraction }, 200, origin);
+          return json(
+            {
+              ok: true,
+              status: validation.status,
+              pendingFields,
+              clarificationQuestion: isPendingInfo ? validation.reason : null,
+              alertLevel: validation.status === "ignored" ? "none" : pendingAlert.alertLevel,
+              extraction: effectiveExtraction,
+            },
+            200,
+            origin,
+          );
         }
 
         if (!env.GOOGLE_SPREADSHEET_ID) {
+          const cfgAlert = evaluateOwnerAlert({
+            extraction: effectiveExtraction,
+            sheetsSyncFailed: true,
+            thresholds: alertThresholds,
+          });
           await updateFirestoreMessageAiFields({
             projectId: env.FIREBASE_PROJECT_ID,
             token: googleToken,
@@ -715,8 +899,15 @@ export default {
               ai_status: "needs_review",
               ai_category: effectiveExtraction.category,
               ai_transcript: effectiveExtraction.transcript ?? null,
+              raw_transcript: vocabNorm.rawTranscript || null,
+              normalized_transcript: vocabNorm.normalizedTranscript || null,
               ai_summary: effectiveExtraction.summary,
               ai_extracted: effectiveExtraction,
+              ledger_status: "saved",
+              sheets_sync_status: "failed",
+              alert_level: cfgAlert.alertLevel,
+              alert_type: cfgAlert.alertType,
+              alert_reason: "GOOGLE_SPREADSHEET_ID not configured.",
               ai_error: "GOOGLE_SPREADSHEET_ID not configured.",
               ai_updated_at: new Date(),
             },
@@ -730,7 +921,7 @@ export default {
             accessToken: googleToken,
             idempotencyKey: effectiveIdempotencyKey,
           });
-          if (prevLedger.found) {
+          if (prevLedger.found && prevLedger.status === "written") {
             await updateFirestoreMessageAiFields({
               projectId: env.FIREBASE_PROJECT_ID,
               token: googleToken,
@@ -753,16 +944,81 @@ export default {
           status: "writing",
           sheet: effectiveExtraction.category,
           rowNumbers: [],
+          rawTranscript: vocabNorm.rawTranscript || null,
+          normalizedTranscript: vocabNorm.normalizedTranscript || null,
         });
 
-        const writeResult = await writeTransactionToSheet({
-          accessToken: googleToken,
-          spreadsheetId: env.GOOGLE_SPREADSHEET_ID,
-          idempotencyKey: effectiveIdempotencyKey,
-          extraction: effectiveExtraction,
-        });
+        let writeResult: Awaited<ReturnType<typeof writeTransactionToSheet>>;
+        try {
+          writeResult = await writeTransactionToSheet({
+            accessToken: googleToken,
+            spreadsheetId: env.GOOGLE_SPREADSHEET_ID,
+            idempotencyKey: effectiveIdempotencyKey,
+            extraction: effectiveExtraction,
+          });
+        } catch (sheetErr) {
+          const sheetErrMsg = sheetErr instanceof Error ? sheetErr.message : "Google Sheets write failed";
+          const syncAlert = evaluateOwnerAlert({
+            extraction: effectiveExtraction,
+            sheetsSyncFailed: true,
+            thresholds: alertThresholds,
+          });
+          await writeLedgerEntry({
+            projectId: env.FIREBASE_PROJECT_ID,
+            accessToken: googleToken,
+            idempotencyKey: effectiveIdempotencyKey,
+            messageId: resolvedOriginalMessageId ?? messageId,
+            status: "sync_failed",
+            sheet: effectiveExtraction.category,
+            rowNumbers: [],
+            rawTranscript: vocabNorm.rawTranscript || null,
+            normalizedTranscript: vocabNorm.normalizedTranscript || null,
+            lastSyncError: sheetErrMsg,
+            alertLevel: "red",
+          }).catch(() => {});
+          await updateFirestoreMessageAiFields({
+            projectId: env.FIREBASE_PROJECT_ID,
+            token: googleToken,
+            messageId,
+            fields: {
+              ai_status: "failed",
+              ai_category: effectiveExtraction.category,
+              ai_transcript: effectiveExtraction.transcript ?? null,
+              raw_transcript: vocabNorm.rawTranscript || null,
+              normalized_transcript: vocabNorm.normalizedTranscript || null,
+              ai_summary: effectiveExtraction.summary,
+              ai_extracted: effectiveExtraction,
+              ledger_status: "saved",
+              sheets_sync_status: "failed",
+              alert_level: syncAlert.alertLevel,
+              alert_type: syncAlert.alertType,
+              alert_reason: syncAlert.alertReason,
+              ai_error: sheetErrMsg,
+              ai_updated_at: new Date(),
+            },
+          });
+          return json({ error: sheetErrMsg, ledgerStatus: "saved", sheetsSyncStatus: "failed", alertLevel: "red" }, 502, origin);
+        }
 
         if (!writeResult.written) {
+          const conflictAlert = evaluateOwnerAlert({
+            extraction: effectiveExtraction,
+            duplicateConflict: /already|duplicate|conflict/i.test(writeResult.needsReviewReason),
+            thresholds: alertThresholds,
+          });
+          await writeLedgerEntry({
+            projectId: env.FIREBASE_PROJECT_ID,
+            accessToken: googleToken,
+            idempotencyKey: effectiveIdempotencyKey,
+            messageId: resolvedOriginalMessageId ?? messageId,
+            status: "pending_info",
+            sheet: effectiveExtraction.category,
+            rowNumbers: [],
+            rawTranscript: vocabNorm.rawTranscript || null,
+            normalizedTranscript: vocabNorm.normalizedTranscript || null,
+            lastSyncError: writeResult.needsReviewReason,
+            alertLevel: conflictAlert.alertLevel,
+          }).catch(() => {});
           await updateFirestoreMessageAiFields({
             projectId: env.FIREBASE_PROJECT_ID,
             token: googleToken,
@@ -771,14 +1027,27 @@ export default {
               ai_status: "needs_review",
               ai_category: effectiveExtraction.category,
               ai_transcript: effectiveExtraction.transcript ?? null,
+              raw_transcript: vocabNorm.rawTranscript || null,
+              normalized_transcript: vocabNorm.normalizedTranscript || null,
               ai_summary: effectiveExtraction.summary,
               ai_extracted: effectiveExtraction,
+              ledger_status: "saved",
+              sheets_sync_status: "pending_info",
+              clarification_question: writeResult.needsReviewReason,
+              alert_level: conflictAlert.alertLevel,
+              alert_type: conflictAlert.alertType,
+              alert_reason: conflictAlert.alertReason,
               ai_error: writeResult.needsReviewReason,
               ai_updated_at: new Date(),
             },
           });
           return json({ ok: true, status: "needs_review", extraction: effectiveExtraction }, 200, origin);
         }
+
+        const successAlert = evaluateOwnerAlert({
+          extraction: effectiveExtraction,
+          thresholds: alertThresholds,
+        });
 
         await writeLedgerEntry({
           projectId: env.FIREBASE_PROJECT_ID,
@@ -788,6 +1057,10 @@ export default {
           status: "written",
           sheet: writeResult.sheet,
           rowNumbers: writeResult.rowNumbers,
+          rawTranscript: vocabNorm.rawTranscript || null,
+          normalizedTranscript: vocabNorm.normalizedTranscript || null,
+          pendingFields: [],
+          alertLevel: successAlert.alertLevel,
         });
 
         if (resolvedOriginalMessageId) {
@@ -801,6 +1074,13 @@ export default {
               ai_category: effectiveExtraction.category,
               ai_summary: effectiveExtraction.summary,
               ai_extracted: effectiveExtraction,
+              pending_fields: [],
+              clarification_question: null,
+              ledger_status: "saved",
+              sheets_sync_status: "synced",
+              alert_level: successAlert.alertLevel,
+              alert_type: successAlert.alertType,
+              alert_reason: successAlert.alertReason,
               ai_sheet_ref: {
                 sheet: writeResult.sheet,
                 rowNumbers: writeResult.rowNumbers,
@@ -819,11 +1099,14 @@ export default {
               ai_status: "ignored",
               ai_category: effectiveExtraction.category,
               ai_summary: `Resolved pending tooling entry: ${effectiveExtraction.summary}`,
+              ledger_status: "not_saved",
+              sheets_sync_status: "skipped",
+              alert_level: "none",
               ai_error: null,
               ai_updated_at: new Date(),
             },
           });
-          return json({ ok: true, status: "logged", resolvedOriginalMessageId, sheetRef: writeResult, extraction: effectiveExtraction }, 200, origin);
+          return json({ ok: true, status: "logged", resolvedOriginalMessageId, sheetRef: writeResult, alertLevel: successAlert.alertLevel, extraction: effectiveExtraction }, 200, origin);
         }
 
         await updateFirestoreMessageAiFields({
@@ -834,8 +1117,17 @@ export default {
             ai_status: "logged",
             ai_category: effectiveExtraction.category,
             ai_transcript: effectiveExtraction.transcript ?? null,
+            raw_transcript: vocabNorm.rawTranscript || null,
+            normalized_transcript: vocabNorm.normalizedTranscript || null,
             ai_summary: effectiveExtraction.summary,
             ai_extracted: effectiveExtraction,
+            pending_fields: [],
+            clarification_question: null,
+            ledger_status: "saved",
+            sheets_sync_status: "synced",
+            alert_level: successAlert.alertLevel,
+            alert_type: successAlert.alertType,
+            alert_reason: successAlert.alertReason,
             ai_sheet_ref: {
               sheet: writeResult.sheet,
               rowNumbers: writeResult.rowNumbers,
@@ -845,7 +1137,7 @@ export default {
             ai_updated_at: new Date(),
           },
         });
-        return json({ ok: true, status: "logged", sheetRef: writeResult, extraction: effectiveExtraction }, 200, origin);
+        return json({ ok: true, status: "logged", sheetRef: writeResult, alertLevel: successAlert.alertLevel, extraction: effectiveExtraction }, 200, origin);
       } catch (err) {
         const msg = err instanceof Error ? err.message : "AI processing failed";
         await updateFirestoreMessageAiFields({

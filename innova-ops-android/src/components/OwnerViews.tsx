@@ -627,50 +627,39 @@ export function OwnerAiView({
   onReviewDecision: (msg: FirebaseChatMessage, decision: "approve" | "reject") => void;
   onRetryAi: (messageId: string) => void;
 }) {
-  const [filter, setFilter] = useState<"recorded" | "info" | "failed" | "activity">("activity");
+  const [filter, setFilter] = useState<"recorded" | "pending" | "alerts" | "failed">("recorded");
 
   const recordedItems = messages.filter((m) => m.ai_status === "logged").reverse();
-  const infoItems = messages.filter((m) => m.ai_status === "needs_review").reverse();
-  const failedItems = messages.filter((m) => m.ai_status === "failed").reverse();
-  const activityItems = messages
-    .filter((m) => m.ai_status && m.ai_status !== "idle")
+  const pendingItems = messages
+    .filter((m) => m.ai_status === "needs_review" && m.alert_level !== "red")
+    .reverse();
+  const alertItems = messages
+    .filter((m) => m.alert_level === "red")
+    .reverse();
+  const failedItems = messages
+    .filter((m) => m.ai_status === "failed" || m.sheets_sync_status === "failed")
     .reverse();
 
   const shown =
     filter === "recorded"
       ? recordedItems
-      : filter === "info"
-        ? infoItems
-        : filter === "failed"
-          ? failedItems
-          : activityItems;
+      : filter === "pending"
+        ? pendingItems
+        : filter === "alerts"
+          ? alertItems
+          : failedItems;
 
   return (
     <div className="flex-1 overflow-y-auto scroll-region p-4 sm:p-6 space-y-5 max-w-5xl w-full mx-auto anim-fade-up">
       <PageHeader
         title="AI Bookkeeping Activity"
-        subtitle="Automatic recording status — no manual approval required for clear transactions"
+        subtitle="Automatic recording by default — owner alerts only for exceptions"
       />
 
       <div
         className="inline-flex flex-wrap rounded-xl border p-1 gap-1"
         style={{ backgroundColor: "var(--bg-subtle)", borderColor: "var(--border-default)" }}
       >
-        <button
-          type="button"
-          onClick={() => {
-            if (filter !== "activity") hapticSelection();
-            setFilter("activity");
-          }}
-          className="h-8 px-3 rounded-lg text-xs font-medium tabular-nums tap-press"
-          style={{
-            backgroundColor: filter === "activity" ? "var(--bg-surface)" : "transparent",
-            color: filter === "activity" ? "var(--text-primary)" : "var(--text-secondary)",
-            boxShadow: filter === "activity" ? "var(--shadow-xs)" : "none",
-          }}
-        >
-          Processing Activity ({activityItems.length})
-        </button>
         <button
           type="button"
           onClick={() => {
@@ -684,22 +673,41 @@ export function OwnerAiView({
             boxShadow: filter === "recorded" ? "var(--shadow-xs)" : "none",
           }}
         >
-          Successfully Recorded ({recordedItems.length})
+          Recorded ({recordedItems.length})
         </button>
         <button
           type="button"
           onClick={() => {
-            if (filter !== "info") hapticSelection();
-            setFilter("info");
+            if (filter !== "pending") hapticSelection();
+            setFilter("pending");
           }}
           className="h-8 px-3 rounded-lg text-xs font-medium tabular-nums tap-press"
           style={{
-            backgroundColor: filter === "info" ? "var(--bg-surface)" : "transparent",
-            color: filter === "info" ? "var(--text-primary)" : "var(--text-secondary)",
-            boxShadow: filter === "info" ? "var(--shadow-xs)" : "none",
+            backgroundColor: filter === "pending" ? "var(--bg-surface)" : "transparent",
+            color: filter === "pending" ? "var(--text-primary)" : "var(--text-secondary)",
+            boxShadow: filter === "pending" ? "var(--shadow-xs)" : "none",
           }}
         >
-          Information Required ({infoItems.length})
+          Pending Info ({pendingItems.length})
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            if (filter !== "alerts") hapticSelection();
+            setFilter("alerts");
+          }}
+          className="h-8 px-3 rounded-lg text-xs font-medium tabular-nums tap-press"
+          style={{
+            backgroundColor: filter === "alerts" ? "var(--bg-surface)" : "transparent",
+            color: filter === "alerts"
+              ? alertItems.length > 0
+                ? "var(--error-text)"
+                : "var(--text-primary)"
+              : "var(--text-secondary)",
+            boxShadow: filter === "alerts" ? "var(--shadow-xs)" : "none",
+          }}
+        >
+          Red Alerts ({alertItems.length})
         </button>
         <button
           type="button"
@@ -714,7 +722,7 @@ export function OwnerAiView({
             boxShadow: filter === "failed" ? "var(--shadow-xs)" : "none",
           }}
         >
-          Failed Operations ({failedItems.length})
+          Failed / Sync ({failedItems.length})
         </button>
       </div>
 
@@ -728,11 +736,11 @@ export function OwnerAiView({
             title={
               filter === "recorded"
                 ? "No transactions recorded yet"
-                : filter === "info"
-                  ? "No items need additional information"
-                  : filter === "failed"
-                    ? "No failed operations"
-                    : "No AI processing activity yet"
+                : filter === "pending"
+                  ? "No items awaiting staff clarification"
+                  : filter === "alerts"
+                    ? "No red alerts"
+                    : "No failed or unsynced operations"
             }
           />
         </div>
@@ -744,7 +752,7 @@ export function OwnerAiView({
               className="rounded-xl border p-4 space-y-2.5"
               style={{
                 backgroundColor: "var(--bg-surface)",
-                borderColor: "var(--border-default)",
+                borderColor: m.alert_level === "red" ? "var(--error-border)" : "var(--border-default)",
               }}
             >
               <div className="flex items-start justify-between gap-2">
@@ -754,26 +762,35 @@ export function OwnerAiView({
                       {m.sender_name}
                     </span>
                     {m.ai_category && <StatusBadge variant="info">{m.ai_category}</StatusBadge>}
+                    {m.alert_level === "red" && (
+                      <StatusBadge variant="error" dot>
+                        Red Alert
+                      </StatusBadge>
+                    )}
                     <StatusBadge
                       variant={
                         m.ai_status === "logged"
                           ? "success"
                           : m.ai_status === "needs_review"
                             ? "warning"
-                            : m.ai_status === "failed"
+                            : m.ai_status === "failed" || m.sheets_sync_status === "failed"
                               ? "error"
                               : "neutral"
                       }
                     >
                       {m.ai_status === "logged"
-                        ? "Recorded"
+                        ? m.sheets_sync_status === "synced"
+                          ? "Recorded • Synced"
+                          : "Recorded"
                         : m.ai_status === "needs_review"
-                          ? "Information Required"
-                          : m.ai_status === "failed"
-                            ? "Failed"
-                            : m.ai_status === "processing"
-                              ? "Processing"
-                              : m.ai_status}
+                          ? "Pending Staff Info"
+                          : m.sheets_sync_status === "failed"
+                            ? "Saved • Sync Failed"
+                            : m.ai_status === "failed"
+                              ? "Failed"
+                              : m.ai_status === "processing"
+                                ? "Processing"
+                                : m.ai_status}
                     </StatusBadge>
                   </div>
                   <p className="text-xs mt-1.5" style={{ color: "var(--text-primary)" }}>
@@ -787,26 +804,51 @@ export function OwnerAiView({
                 </span>
               </div>
 
-              {m.ai_error && (
+              {m.raw_transcript && m.normalized_transcript && m.raw_transcript !== m.normalized_transcript && (
+                <div
+                  className="text-[11px] rounded-lg border px-3 py-2 space-y-0.5"
+                  style={{
+                    backgroundColor: "var(--bg-subtle)",
+                    borderColor: "var(--border-default)",
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  <p><strong>Raw:</strong> “{m.raw_transcript}”</p>
+                  <p><strong>Normalized:</strong> “{m.normalized_transcript}”</p>
+                </div>
+              )}
+
+              {(m.alert_reason || m.clarification_question || m.ai_error) && (
                 <p
                   className="text-xs rounded-lg border px-3 py-2"
                   style={{
-                    backgroundColor: m.ai_status === "failed" ? "var(--error-bg)" : "var(--warning-bg)",
-                    borderColor: m.ai_status === "failed" ? "var(--error-border)" : "var(--warning-border)",
-                    color: m.ai_status === "failed" ? "var(--error-text)" : "var(--warning-text)",
+                    backgroundColor:
+                      m.alert_level === "red" || m.ai_status === "failed" || m.sheets_sync_status === "failed"
+                        ? "var(--error-bg)"
+                        : "var(--warning-bg)",
+                    borderColor:
+                      m.alert_level === "red" || m.ai_status === "failed" || m.sheets_sync_status === "failed"
+                        ? "var(--error-border)"
+                        : "var(--warning-border)",
+                    color:
+                      m.alert_level === "red" || m.ai_status === "failed" || m.sheets_sync_status === "failed"
+                        ? "var(--error-text)"
+                        : "var(--warning-text)",
                   }}
                 >
-                  {m.ai_error}
+                  {m.alert_level === "red" && m.alert_reason
+                    ? m.alert_reason
+                    : m.clarification_question || m.ai_error}
                 </p>
               )}
 
-              {m.ai_status === "needs_review" && (
+              {m.ai_status === "needs_review" && m.pending_fields && m.pending_fields.length > 0 && (
                 <p className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                  Not written to Google Sheets. Send a clarification or complete details to record automatically.
+                  Pending fields: <strong style={{ color: "var(--text-primary)" }}>{m.pending_fields.join(", ")}</strong>. Saved to ledger; awaiting staff reply.
                 </p>
               )}
 
-              {m.ai_status === "failed" && (
+              {(m.ai_status === "failed" || m.sheets_sync_status === "failed") && (
                 <button
                   type="button"
                   onClick={() => {
@@ -821,7 +863,7 @@ export function OwnerAiView({
                   }}
                 >
                   <RefreshCw className="h-3.5 w-3.5" />
-                  Retry Processing
+                  {m.sheets_sync_status === "failed" ? "Retry Sheet Sync" : "Retry Processing"}
                 </button>
               )}
             </div>

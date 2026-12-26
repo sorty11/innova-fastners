@@ -1613,20 +1613,20 @@ export default function App() {
                 boxShadow: "var(--shadow-xs)",
               }}
             >
-              <span>AI Review</span>
+              <span>Alerts</span>
               <span
                 className="rounded-full px-1.5 py-0.5 text-[10px] font-semibold leading-none tabular-nums"
                 style={
-                  messages.some((m) => m.ai_status === "needs_review")
+                  messages.some((m) => m.alert_level === "red" || m.sheets_sync_status === "failed")
                     ? {
-                        backgroundColor: "var(--warning-bg)",
-                        color: "var(--warning-text)",
-                        border: "1px solid var(--warning-border)",
+                        backgroundColor: "var(--error-bg)",
+                        color: "var(--error-text)",
+                        border: "1px solid var(--error-border)",
                       }
                     : { backgroundColor: "var(--bg-subtle)", color: "var(--text-secondary)" }
                 }
               >
-                {messages.filter((m) => m.ai_status === "needs_review").length}
+                {messages.filter((m) => m.alert_level === "red" || m.sheets_sync_status === "failed").length}
               </span>
             </button>
           </div>
@@ -1884,9 +1884,9 @@ export default function App() {
             style={{ borderColor: "var(--border-default)" }}
           >
             <div>
-              <h2 className="text-base font-semibold">AI Review Queue</h2>
+              <h2 className="text-base font-semibold">Owner Alerts &amp; Exceptions</h2>
               <p className="text-xs" style={{ color: "var(--text-secondary)" }}>
-                Uncertain transactions awaiting owner review
+                Only high-impact anomalies and sync failures require attention
               </p>
             </div>
             <button
@@ -2318,16 +2318,18 @@ export default function App() {
                         {msg.ai_status === "logged"
                           ? `Recorded${msg.ai_category ? ` • ${msg.ai_category}` : ""}`
                           : msg.ai_status === "needs_review"
-                            ? `Information Required${msg.ai_category ? ` • ${msg.ai_category}` : ""}`
-                            : msg.ai_status === "failed"
-                              ? msg.transcript_status === "failed"
-                                ? "Transcription Failed"
-                                : "AI Failed"
-                              : msg.ai_status === "ignored"
-                                ? "Ignored"
-                                : msg.message_type === "voice" && msg.transcript_status !== "completed"
-                                  ? "Transcribing…"
-                                  : "Processing…"}
+                            ? `Pending Info${msg.ai_category ? ` • ${msg.ai_category}` : ""}`
+                            : msg.sheets_sync_status === "failed"
+                              ? "Saved • Sync Failed"
+                              : msg.ai_status === "failed"
+                                ? msg.transcript_status === "failed"
+                                  ? "Transcription Failed"
+                                  : "AI Failed"
+                                : msg.ai_status === "ignored"
+                                  ? "Ignored"
+                                  : msg.message_type === "voice" && msg.transcript_status !== "completed"
+                                    ? "Transcribing…"
+                                    : "Processing…"}
                       </span>
                       {msg.ai_status === "failed" && msg.transcript_status !== "failed" && (
                         <button
@@ -2342,11 +2344,12 @@ export default function App() {
                           Retry AI
                         </button>
                       )}
-                      {msg.ai_error && (msg.ai_status === "needs_review" || msg.ai_status === "failed") && (
-                        <span className="text-[10px] leading-snug" style={{ color: "var(--text-secondary)" }}>
-                          {msg.ai_error}
-                        </span>
-                      )}
+                      {(msg.clarification_question || msg.ai_error) &&
+                        (msg.ai_status === "needs_review" || msg.ai_status === "failed") && (
+                          <span className="text-[10px] leading-snug" style={{ color: "var(--text-secondary)" }}>
+                            {msg.clarification_question || msg.ai_error}
+                          </span>
+                        )}
                     </div>
                   )}
 

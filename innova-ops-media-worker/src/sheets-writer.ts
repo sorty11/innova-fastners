@@ -305,32 +305,55 @@ export async function writeLedgerEntry(params: {
   accessToken: string;
   idempotencyKey: string;
   messageId: string;
-  status: "writing" | "written";
+  status: "writing" | "written" | "pending_info" | "sync_failed";
   sheet: string;
   rowNumbers: number[];
+  rawTranscript?: string | null;
+  normalizedTranscript?: string | null;
+  pendingFields?: string[];
+  lastSyncError?: string | null;
+  alertLevel?: "none" | "info" | "warning" | "red";
   fetchFn?: typeof fetch;
 }): Promise<void> {
   const fetchImpl = params.fetchFn ?? fetch;
   const url = `https://firestore.googleapis.com/v1/projects/${params.projectId}/databases/(default)/documents/ai_ledger/${encodeURIComponent(params.idempotencyKey)}`;
+  const fields: Record<string, unknown> = {
+    message_id: { stringValue: params.messageId },
+    status: { stringValue: params.status },
+    sheet: { stringValue: params.sheet },
+    row_numbers: {
+      arrayValue: {
+        values: params.rowNumbers.map((n) => ({ integerValue: String(n) })),
+      },
+    },
+    updated_at: { timestampValue: new Date().toISOString() },
+  };
+  if (params.rawTranscript !== undefined && params.rawTranscript !== null) {
+    fields.raw_transcript = { stringValue: params.rawTranscript };
+  }
+  if (params.normalizedTranscript !== undefined && params.normalizedTranscript !== null) {
+    fields.normalized_transcript = { stringValue: params.normalizedTranscript };
+  }
+  if (params.pendingFields !== undefined) {
+    fields.pending_fields = {
+      arrayValue: {
+        values: params.pendingFields.map((f) => ({ stringValue: f })),
+      },
+    };
+  }
+  if (params.lastSyncError !== undefined && params.lastSyncError !== null) {
+    fields.last_sync_error = { stringValue: params.lastSyncError };
+  }
+  if (params.alertLevel !== undefined) {
+    fields.alert_level = { stringValue: params.alertLevel };
+  }
   const res = await fetchImpl(url, {
     method: "PATCH",
     headers: {
       Authorization: `Bearer ${params.accessToken}`,
       "Content-Type": "application/json",
     },
-    body: JSON.stringify({
-      fields: {
-        message_id: { stringValue: params.messageId },
-        status: { stringValue: params.status },
-        sheet: { stringValue: params.sheet },
-        row_numbers: {
-          arrayValue: {
-            values: params.rowNumbers.map((n) => ({ integerValue: String(n) })),
-          },
-        },
-        updated_at: { timestampValue: new Date().toISOString() },
-      },
-    }),
+    body: JSON.stringify({ fields }),
   });
   if (!res.ok) {
     throw new Error(`Ledger write failed (${res.status})`);
